@@ -1,0 +1,278 @@
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# SecretProviderClass — mounts Key Vault secrets via CSI driver
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: transformation-svc-secrets
+  namespace: transformation
+spec:
+  provider: azure
+  parameters:
+    usePodIdentity: "false"
+    useVMManagedIdentity: "false"
+    clientID: "${WORKLOAD_IDENTITY_CLIENT_ID}"
+    keyvaultName: "${KEY_VAULT_NAME}"
+    tenantId: "${AZURE_TENANT_ID}"
+    objects: |
+      array:
+        - |
+          objectName: db-connection-string
+          objectType: secret
+          objectVersion: ""
+        - |
+          objectName: servicebus-connection-string
+          objectType: secret
+          objectVersion: ""
+        - |
+          objectName: api-key
+          objectType: secret
+          objectVersion: ""
+  secretObjects:
+    - secretName: transformation-svc-secrets
+      type: Opaque
+      data:
+        - objectName: db-connection-string
+          key: DB_CONNECTION_STRING
+        - objectName: servicebus-connection-string
+          key: SERVICEBUS_CONNECTION_STRING
+        - objectName: api-key
+          key: API_KEY
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# ServiceAccount — Workload Identity binding
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: transformation-svc
+  namespace: transformation
+  annotations:
+    azure.workload.identity/client-id: "${WORKLOAD_IDENTITY_CLIENT_ID}"
+    azure.workload.identity/tenant-id: "${AZURE_TENANT_ID}"
+  labels:
+    azure.workload.identity/use: "true"
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# ConfigMap — non-sensitive configuration
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: transformation-svc-config
+  namespace: transformation
+data:
+  APP_ENV: "production"
+  LOG_LEVEL: "INFO"
+  PORT: "8080"
+  SERVICEBUS_TOPIC: "transformation-events"
+  APPINSIGHTS_ENABLED: "true"
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Deployment
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: transformation-svc
+  namespace: transformation
+  labels:
+    app: transformation-svc
+    version: "1.0.0"
+    component: microservice
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: transformation-svc
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: transformation-svc
+        azure.workload.identity/use: "true"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: transformation-svc
+      automountServiceAccountToken: true
+
+      # ── Security Context (Pod level) ──────────────────────────────────
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: transformation-svc
+          image: "${ACR_NAME}.azurecr.io/transformation-svc:${IMAGE_TAG}"
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+
+          # ── Security Context (Container level) ──────────────────────
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: ["ALL"]
+
+          # ── Resource limits ─────────────────────────────────────────
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+          # ── Environment from ConfigMap ───────────────────────────────
+          envFrom:
+            - configMapRef:
+                name: transformation-svc-config
+
+          # ── Environment from Key Vault secrets ──────────────────────
+          env:
+            - name: DB_CONNECTION_STRING
+              valueFrom:
+                secretKeyRef:
+                  name: transformation-svc-secrets
+                  key: DB_CONNECTION_STRING
+            - name: SERVICEBUS_CONNECTION_STRING
+              valueFrom:
+                secretKeyRef:
+                  name: transformation-svc-secrets
+                  key: SERVICEBUS_CONNECTION_STRING
+
+          # ── Key Vault volume mount ───────────────────────────────────
+          volumeMounts:
+            - name: secrets-store
+              mountPath: "/mnt/secrets"
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+
+          # ── Probes ──────────────────────────────────────────────────
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 3
+            timeoutSeconds: 5
+
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+
+          startupProbe:
+            httpGet:
+              path: /healthz/startup
+              port: http
+            failureThreshold: 30
+            periodSeconds: 5
+
+      volumes:
+        - name: secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: transformation-svc-secrets
+        - name: tmp
+          emptyDir: {}
+
+      # ── Topology spread for HA across zones ─────────────────────────
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: transformation-svc
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Service
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: transformation-svc
+  namespace: transformation
+  labels:
+    app: transformation-svc
+spec:
+  selector:
+    app: transformation-svc
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+  type: ClusterIP
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# HorizontalPodAutoscaler
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: transformation-svc-hpa
+  namespace: transformation
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: transformation-svc
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# PodDisruptionBudget
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: transformation-svc-pdb
+  namespace: transformation
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: transformation-svc

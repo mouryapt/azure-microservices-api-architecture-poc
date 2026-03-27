@@ -1,0 +1,455 @@
+###############################################################################
+# Azure DevOps Pipeline — Azure Microservices Architecture
+# Author  : Mourya Padmanabhuni
+# Stages  : validate → build → test → deploy-staging → deploy-prod
+###############################################################################
+
+trigger:
+  branches:
+    include:
+      - main
+      - release/*
+  paths:
+    exclude:
+      - docs/**
+      - "*.md"
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  - group: microservices-common         # Variable group in Azure DevOps Library
+  - name: terraformVersion
+    value: "1.6.3"
+  - name: helmVersion
+    value: "3.14.0"
+  - name: dockerfileDir
+    value: "$(Build.SourcesDirectory)"
+  - name: helmChartPath
+    value: "$(Build.SourcesDirectory)/helm"
+  - name: tfWorkingDir
+    value: "$(Build.SourcesDirectory)/terraform"
+  - name: imageTag
+    value: "$(Build.BuildId)"
+
+pool:
+  vmImage: "ubuntu-22.04"
+
+stages:
+
+  ###########################################################################
+  # STAGE 1: Validate — Terraform, Kubernetes YAML, Security Scanning
+  ###########################################################################
+  - stage: validate
+    displayName: "Validate — IaC & Config"
+    jobs:
+      - job: TerraformValidate
+        displayName: "Terraform Validate + tfsec"
+        steps:
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform $(terraformVersion)"
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Init"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              workingDirectory: $(tfWorkingDir)
+              backendServiceArm: $(azureServiceConnection)
+              backendAzureRmResourceGroupName: $(tfstateResourceGroup)
+              backendAzureRmStorageAccountName: $(tfstateStorageAccount)
+              backendAzureRmContainerName: "tfstate"
+              backendAzureRmKey: "microservices-poc.tfstate"
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Validate"
+            inputs:
+              provider: "azurerm"
+              command: "validate"
+              workingDirectory: $(tfWorkingDir)
+
+          - script: |
+              curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+              tfsec $(tfWorkingDir) --format junit --out tfsec-results.xml || true
+            displayName: "Run tfsec Security Scan"
+
+          - task: PublishTestResults@2
+            displayName: "Publish tfsec Results"
+            inputs:
+              testResultsFormat: "JUnit"
+              testResultsFiles: "tfsec-results.xml"
+              failTaskOnFailedTests: false
+            condition: always()
+
+      - job: KubernetesLint
+        displayName: "Kubernetes YAML Lint"
+        steps:
+          - script: |
+              pip install yamllint
+              yamllint kubernetes/ --config-file .yamllint.yml || true
+            displayName: "yamllint Kubernetes manifests"
+
+          - script: |
+              curl -s https://raw.githubusercontent.com/zegl/kube-score/master/ci/install-kube-score.sh | bash
+              kube-score score kubernetes/microservice-deployment.yaml --output-format ci
+            displayName: "kube-score policy check"
+
+  ###########################################################################
+  # STAGE 2: Build — Docker images and push to ACR
+  ###########################################################################
+  - stage: build
+    displayName: "Build — Docker + Helm"
+    dependsOn: validate
+    condition: succeeded()
+    jobs:
+      - job: DockerBuildPush
+        displayName: "Docker Build and Push to ACR"
+        steps:
+          - task: Docker@2
+            displayName: "Build Orders API image"
+            inputs:
+              command: "build"
+              repository: "$(acrLoginServer)/orders-api"
+              dockerfile: "$(dockerfileDir)/services/orders/Dockerfile"
+              buildContext: "$(dockerfileDir)/services/orders"
+              tags: |
+                $(imageTag)
+                latest
+
+          - task: Docker@2
+            displayName: "Push Orders API to ACR"
+            inputs:
+              command: "push"
+              containerRegistry: $(acrServiceConnection)
+              repository: "$(acrLoginServer)/orders-api"
+              tags: |
+                $(imageTag)
+                latest
+
+          - task: Docker@2
+            displayName: "Build Inventory API image"
+            inputs:
+              command: "build"
+              repository: "$(acrLoginServer)/inventory-api"
+              dockerfile: "$(dockerfileDir)/services/inventory/Dockerfile"
+              buildContext: "$(dockerfileDir)/services/inventory"
+              tags: |
+                $(imageTag)
+                latest
+
+          - task: Docker@2
+            displayName: "Push Inventory API to ACR"
+            inputs:
+              command: "push"
+              containerRegistry: $(acrServiceConnection)
+              repository: "$(acrLoginServer)/inventory-api"
+              tags: |
+                $(imageTag)
+                latest
+
+      - job: HelmLint
+        displayName: "Helm Chart Lint"
+        steps:
+          - script: |
+              curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+              helm version
+            displayName: "Install Helm $(helmVersion)"
+
+          - script: |
+              helm lint $(helmChartPath)/orders-api
+              helm lint $(helmChartPath)/inventory-api
+            displayName: "Helm Lint Charts"
+
+          - script: |
+              helm template orders-api $(helmChartPath)/orders-api \
+                --set image.tag=$(imageTag) \
+                --set image.repository=$(acrLoginServer)/orders-api \
+                > /tmp/orders-api-rendered.yaml
+              cat /tmp/orders-api-rendered.yaml
+            displayName: "Helm Template Dry Run"
+
+  ###########################################################################
+  # STAGE 3: Test — Unit, Integration, Compliance
+  ###########################################################################
+  - stage: test
+    displayName: "Test — Unit + Architecture Compliance"
+    dependsOn: build
+    condition: succeeded()
+    jobs:
+      - job: PytestCompliance
+        displayName: "pytest Architecture Compliance"
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.11"
+
+          - script: |
+              pip install pytest pyyaml lxml
+              pytest tests/test_architecture_compliance.py \
+                --tb=short \
+                --junitxml=pytest-results.xml \
+                -v
+            displayName: "Run Architecture Compliance Tests"
+
+          - task: PublishTestResults@2
+            displayName: "Publish pytest Results"
+            inputs:
+              testResultsFormat: "JUnit"
+              testResultsFiles: "pytest-results.xml"
+              failTaskOnFailedTests: true
+            condition: always()
+
+      - job: TerraformPlanStaging
+        displayName: "Terraform Plan (Staging)"
+        steps:
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Init"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              workingDirectory: $(tfWorkingDir)
+              backendServiceArm: $(azureServiceConnection)
+              backendAzureRmResourceGroupName: $(tfstateResourceGroup)
+              backendAzureRmStorageAccountName: $(tfstateStorageAccount)
+              backendAzureRmContainerName: "tfstate"
+              backendAzureRmKey: "microservices-poc-staging.tfstate"
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Plan (Staging)"
+            inputs:
+              provider: "azurerm"
+              command: "plan"
+              workingDirectory: $(tfWorkingDir)
+              environmentServiceNameAzureRM: $(azureServiceConnection)
+              commandOptions: >
+                -var-file="environments/staging.tfvars"
+                -out=$(Build.ArtifactStagingDirectory)/tfplan-staging
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: "$(Build.ArtifactStagingDirectory)/tfplan-staging"
+              artifactName: "tfplan-staging"
+
+  ###########################################################################
+  # STAGE 4: Deploy Staging
+  ###########################################################################
+  - stage: deploy_staging
+    displayName: "Deploy — Staging"
+    dependsOn: test
+    condition: succeeded()
+    variables:
+      - name: environment
+        value: staging
+    jobs:
+      - deployment: TerraformApplyStaging
+        displayName: "Terraform Apply — Staging"
+        environment: "microservices-staging"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadBuildArtifacts@1
+                  inputs:
+                    artifactName: "tfplan-staging"
+                    downloadPath: "$(Pipeline.Workspace)"
+
+                - task: TerraformInstaller@1
+                  inputs:
+                    terraformVersion: $(terraformVersion)
+
+                - task: TerraformTaskV4@4
+                  displayName: "Terraform Apply — Staging"
+                  inputs:
+                    provider: "azurerm"
+                    command: "apply"
+                    workingDirectory: $(tfWorkingDir)
+                    environmentServiceNameAzureRM: $(azureServiceConnection)
+                    commandOptions: "$(Pipeline.Workspace)/tfplan-staging"
+
+      - deployment: HelmDeployStaging
+        displayName: "Helm Deploy — Staging AKS"
+        dependsOn: TerraformApplyStaging
+        environment: "microservices-staging"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: KubernetesManifest@1
+                  displayName: "kubectl: Create microservices namespace"
+                  inputs:
+                    action: "createSecret"
+                    kubernetesServiceConnection: $(aksServiceConnectionStaging)
+                    namespace: microservices
+                    secretType: dockerRegistry
+                    secretName: acr-pull-secret
+                    dockerRegistryEndpoint: $(acrServiceConnection)
+
+                - script: |
+                    helm upgrade --install orders-api $(helmChartPath)/orders-api \
+                      --namespace microservices \
+                      --create-namespace \
+                      --set image.tag=$(imageTag) \
+                      --set image.repository=$(acrLoginServer)/orders-api \
+                      --set environment=staging \
+                      --wait --timeout 5m
+                  displayName: "Helm Deploy orders-api to Staging"
+
+                - script: |
+                    helm upgrade --install inventory-api $(helmChartPath)/inventory-api \
+                      --namespace microservices \
+                      --set image.tag=$(imageTag) \
+                      --set image.repository=$(acrLoginServer)/inventory-api \
+                      --set environment=staging \
+                      --wait --timeout 5m
+                  displayName: "Helm Deploy inventory-api to Staging"
+
+      - deployment: ApimPolicyStaging
+        displayName: "APIM Policy Deploy — Staging"
+        dependsOn: HelmDeployStaging
+        environment: "microservices-staging"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: "Deploy APIM Policy to Staging"
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az apim api policy create \
+                        --resource-group rg-microsvcs-staging-uks \
+                        --service-name apim-microsvcs-staging-uks \
+                        --api-id orders-api \
+                        --xml-policy @api-management/api-policy.xml
+
+  ###########################################################################
+  # STAGE 5: Deploy Production (manual approval gate)
+  ###########################################################################
+  - stage: deploy_prod
+    displayName: "Deploy — Production"
+    dependsOn: deploy_staging
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - name: environment
+        value: prod
+    jobs:
+      - deployment: TerraformApplyProd
+        displayName: "Terraform Apply — Production"
+        environment: "microservices-prod"    # Environment has approval gate configured
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: TerraformInstaller@1
+                  inputs:
+                    terraformVersion: $(terraformVersion)
+
+                - task: TerraformTaskV4@4
+                  displayName: "Terraform Init — Prod"
+                  inputs:
+                    provider: "azurerm"
+                    command: "init"
+                    workingDirectory: $(tfWorkingDir)
+                    backendServiceArm: $(azureServiceConnection)
+                    backendAzureRmResourceGroupName: $(tfstateResourceGroup)
+                    backendAzureRmStorageAccountName: $(tfstateStorageAccount)
+                    backendAzureRmContainerName: "tfstate"
+                    backendAzureRmKey: "microservices-poc-prod.tfstate"
+
+                - task: TerraformTaskV4@4
+                  displayName: "Terraform Plan — Prod"
+                  inputs:
+                    provider: "azurerm"
+                    command: "plan"
+                    workingDirectory: $(tfWorkingDir)
+                    environmentServiceNameAzureRM: $(azureServiceConnection)
+                    commandOptions: >
+                      -var-file="environments/prod.tfvars"
+                      -out=$(Build.ArtifactStagingDirectory)/tfplan-prod
+
+                - task: TerraformTaskV4@4
+                  displayName: "Terraform Apply — Prod"
+                  inputs:
+                    provider: "azurerm"
+                    command: "apply"
+                    workingDirectory: $(tfWorkingDir)
+                    environmentServiceNameAzureRM: $(azureServiceConnection)
+                    commandOptions: "$(Build.ArtifactStagingDirectory)/tfplan-prod"
+
+      - deployment: HelmDeployProd
+        displayName: "Helm Deploy — Production AKS"
+        dependsOn: TerraformApplyProd
+        environment: "microservices-prod"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    helm upgrade --install orders-api $(helmChartPath)/orders-api \
+                      --namespace microservices \
+                      --create-namespace \
+                      --set image.tag=$(imageTag) \
+                      --set image.repository=$(acrLoginServer)/orders-api \
+                      --set environment=prod \
+                      --set replicaCount=3 \
+                      --wait --timeout 10m
+                  displayName: "Helm Deploy orders-api to Prod"
+
+                - script: |
+                    helm upgrade --install inventory-api $(helmChartPath)/inventory-api \
+                      --namespace microservices \
+                      --set image.tag=$(imageTag) \
+                      --set image.repository=$(acrLoginServer)/inventory-api \
+                      --set environment=prod \
+                      --set replicaCount=3 \
+                      --wait --timeout 10m
+                  displayName: "Helm Deploy inventory-api to Prod"
+
+      - deployment: ApimPolicyProd
+        displayName: "APIM Policy Deploy — Production"
+        dependsOn: HelmDeployProd
+        environment: "microservices-prod"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: "Deploy APIM Policy to Production"
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az apim api policy create \
+                        --resource-group rg-microsvcs-prod-uks \
+                        --service-name apim-microsvcs-prod-uks \
+                        --api-id orders-api \
+                        --xml-policy @api-management/api-policy.xml
+
+                - task: AzureCLI@2
+                  displayName: "Smoke Test — APIM Gateway Health"
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      GATEWAY_URL=$(az apim show \
+                        --resource-group rg-microsvcs-prod-uks \
+                        --name apim-microsvcs-prod-uks \
+                        --query gatewayUrl -o tsv)
+                      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$GATEWAY_URL/health")
+                      if [ "$HTTP_CODE" != "200" ]; then
+                        echo "Health check failed: HTTP $HTTP_CODE"
+                        exit 1
+                      fi
+                      echo "Health check passed: HTTP $HTTP_CODE"
